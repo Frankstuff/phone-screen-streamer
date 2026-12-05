@@ -1,0 +1,61 @@
+# Measuring preview latency
+
+Research resolution for [Find a trustworthy way to measure preview latency](https://github.com/Frankstuff/phone-screen-streamer/issues/3), 2026-12-04.
+
+Scope: one stock USB iPhone, a native Swift Mac live preview, public APIs, and no companion phone app. The reported problem is consistent delay, not stutter. Environment supplied by the investigation: macOS 15.7.3 arm64, Xcode 26.0.1, Swift 6.2, macOS 26 SDK. No iPhone was detected during inspection. This note specifies an experiment; no captures, latency measurements, or renderer implementation were performed.
+
+## Decision
+
+Use **paired optical observations as the reference for preview latency**, supplemented by Mac pipeline instrumentation. Preview latency starts with a visible change on the iPhone and ends with the corresponding visible change on the Mac. Capture callbacks and rendering submissions observe different boundaries.
+
+An independent camera that can see both displays is a prerequisite for the recommended optical method; none is known to be available. Without it, run the software baseline below and report sample age, queue residence, and frame cadence. Leave absolute visible preview latency unmeasured.
+
+## What software timestamps establish
+
+| Observation | Legitimate interpretation | Does not establish |
+| --- | --- | --- |
+| Sample presentation timestamp, PTS | A point on the capture session's synchronization timeline | When the iPhone's physical display emitted the corresponding pixels |
+| Host time at callback entry | When application code began handling that sample | USB arrival time or source display time |
+| Host time at renderer handoff | When the application submitted that frame | When it became visible |
+| Renderer presentation report, if available | A reported Mac presentation event associated with a frame | The missing iPhone-visible endpoint |
+| Consecutive callback or presentation intervals | Frame cadence at the named boundary | Preview latency or source frame rate |
+
+Apple defines `CMSampleBufferGetPresentationTimeStamp` as the earliest numerical presentation timestamp in the buffer; for a normal one-image video buffer this identifies its sample. It can be invalid. Preserve its rational value, timescale, flags, and epoch; converting to seconds changes representation, not clock identity. [Sample PTS](https://developer.apple.com/documentation/coremedia/cmsamplebuffergetpresentationtimestamp(_:)), [CMTime](https://developer.apple.com/documentation/coremedia/cmtime-api).
+
+All capture-output sample timestamps use `AVCaptureSession.synchronizationClock`. It is optional and available from macOS 12.3, so it is supported by the stated runtime; older examples use the deprecated `masterClock`. The input port's clock is a separate optional source-clock reference, useful when mapping back to original device timestamps, not a prerequisite for session-to-host conversion. [Synchronization clock](https://developer.apple.com/documentation/avfoundation/avcapturesession/synchronizationclock), [masterClock](https://developer.apple.com/documentation/avfoundation/avcapturesession/masterclock).
+
+For each callback, record host time immediately using `CMClockGetTime(CMClockGetHostTimeClock())`. If the session clock exists and PTS is numeric, convert PTS with `CMSyncConvertTime(pts, from: sessionClock, to: hostClock)`. Validate the result and compatible epochs before subtraction. Core Media accounts for clock rates/offsets and measured drift; its host clock uses `mach_absolute_time`. Do not substitute wall-clock `Date`, assume equal timescales imply equal clocks, or manually multiply raw Mach ticks. [Clock conversion](https://developer.apple.com/documentation/coremedia/cmsyncconverttime(_:from:to:)), [host clock](https://developer.apple.com/documentation/coremedia/cmclockgethosttimeclock()).
+
+Call the difference **sample age at callback**, never end-to-end preview latency. The public references establish the timestamp's clock, but do not establish where the USB iPhone screen producer stamps its image relative to physical iPhone scanout. Conversion cannot supply that missing event relationship. Missing clocks, nonnumeric times, restarts, epoch changes, or discontinuities invalidate affected comparisons; start a new measurement segment. Negative or surprising ages merit investigation, not clamping to zero.
+
+Measure callback-to-handoff residence entirely on the same host clock. Separately record time spent in the callback, pending-frame count, and replaced-frame count. An application receipt sequence number tracks a buffer through these stages; it is not the producer's frame number. Record consecutive PTS differences and callback intervals separately. These distinguish bursty delivery from accumulation after receipt; neither reveals the rate before upstream frame discarding.
+
+## Buffering and presentation
+
+Apple recommends fast capture delegates and warns that retaining buffers can also stall other outputs. With `alwaysDiscardsLateVideoFrames = true`, the capture output limits its trailing queue to one frame; dropped-frame callbacks include reasons such as lateness, exhausted buffers, and discontinuity. This does not bound a queue the application subsequently creates on the main thread. For an uncompressed preview, a replaceable pending frame is a candidate to compare against queued work. These are experiment variables, not a diagnosis of the user's consistent delay. [TN2445](https://developer.apple.com/library/archive/technotes/tn2445/_index.html), [late-frame policy](https://developer.apple.com/documentation/avfoundation/avcapturevideodataoutput/alwaysdiscardslatevideoframes).
+
+Renderer scheduling is another independent variable. `AVSampleBufferDisplayLayer.controlTimebase` determines timestamp interpretation; without one, it uses host time. A `DisplayImmediately` attachment requests display as soon as possible; the video renderer documents replacement of previously enqueued images and discourages combining this mode with a control timebase or render synchronizer. Its readiness flag describes queue capacity, not a display timestamp. Record the selected policy rather than changing timestamps blindly. [Timebase](https://developer.apple.com/documentation/avfoundation/avsamplebufferdisplaylayer/controltimebase), [enqueue behavior](https://developer.apple.com/documentation/avfoundation/avsamplebuffervideorenderer/enqueue(_:)), [readiness](https://developer.apple.com/documentation/avfoundation/avsamplebuffervideorenderer/isreadyformoremediadata).
+
+If a later renderer uses Metal, associate each drawable with its source sample and read `presentedTime` in `addPresentedHandler`. Apple reports host seconds for onscreen presentation; zero means not presented or dropped. Use that timestamp, not the callback's execution time. It permits a Mac receipt-to-reported-presentation interval after clock alignment, but does not calibrate panel response or recover the iPhone-visible endpoint. An enqueue call, UI update, GPU completion, or display-link tick alone is not evidence that this particular frame appeared. [Presentation time](https://developer.apple.com/documentation/metal/mtldrawable/presentedtime), [presentation handler](https://developer.apple.com/documentation/metal/mtldrawable/addpresentedhandler(_:)).
+
+## Minimal comparison protocol
+
+1. **Choose the source workload.** Prepare one unprotected local test clip playable in Photos, containing a large unique sequence ID and a high-contrast patch with a fixed sequence of irregular dwell times. This requires a test asset, not a phone app. Replay the identical clip for every run. Use the actual visible transition as the reference, never the clip's nominal playback time. Add a separate representative scrolling workload later; a simple clip alone cannot establish performance for every screen workload.
+
+2. **Fix conditions.** Record phone/iOS, Mac/macOS, cable and port, capture format/dimensions when observable, display refresh setting, window size/location, audio selection, power mode, and workload. Warm up for a fixed period, then use the same observation duration. Keep windows visible and unobscured. Treat QuickTime's unknown internal format or queue policy as an uncontrolled difference, not as equivalent settings.
+
+3. **Run A/B/B/A, one viewer at a time.** A is QuickTime's live view: File → New Movie Recording, select the connected iPhone as camera, and leave recording stopped. Apple documents this selection path. Record its quality/audio choices. B is the initial AVFoundation preview with its configuration recorded. Do not run both capture clients simultaneously or record the desktop during the baseline. Repeat several blocks to expose warm-up, load, or thermal trends. [QuickTime connected-device workflow](https://support.apple.com/en-gb/guide/quicktime-player/qtp356b55534/mac).
+
+4. **Collect the software baseline in B.** Log sequence, original PTS, converted PTS when valid, callback entry/exit, handoff, queue depth, replacements, and capture drop reasons. Add presentation reports only if the renderer actually exposes them. Buffer small records in memory and write after the run; compare logging enabled/disabled to expose observer overhead. With no independent camera, retain this dataset, configuration, and qualitative QuickTime observations. Do not manufacture a numeric QuickTime comparison from unavailable timestamps. Independent stopwatches on phone and Mac have unknown offset/drift; they do not supply synchronized endpoints.
+
+5. **If a camera is available, film both screens in one shot.** Use a verified high acquisition rate, short exposure, stable framing, and readable identifiers. A separate high-speed phone/camera is suitable; the streamed phone is not an independent observer. Match corresponding patches at fixed display locations and approximately the same camera sensor row. For every identifiable transition, annotate the first camera frame showing it on the phone and on the Mac. Save the original video and annotations; use acquisition timing, not slow-motion playback speed. Camera frame counting is an established end-to-end technique, and Schmid/Wimmer validate their instrument against it. [Primary measurement study, §4](https://epub.uni-regensburg.de/45570/1/yet-another-latency-measuring-device.pdf).
+
+## Precision, interpretation, and remaining uncertainty
+
+For uniformly spaced camera frames, estimate `L = (MacFrame − PhoneFrame) / cameraFPS`. This is a proposed sampling calculation, not a measured value. If each transition lies between adjacent observations, ideal quantization alone gives approximately ±one camera interval on their difference: 4.17 ms at 240 fps or 16.67 ms at 60 fps. Exposure, ambiguous transitions, missing frames, display scanout, and pixel response add uncertainty. Rolling shutters expose rows at different times, motivating the same-row setup; it does not remove the displays' own scanout effects. [Camera manufacturer's shutter explanation](https://docs.baslerweb.com/electronic-shutter-types).
+
+Avoid a repeating two-state pattern that can be matched to the wrong cycle. Unique IDs and irregular spacing reduce phase ambiguity; repeated trials sample different refresh phases. Do not infer sub-frame precision merely by averaging many observations, and do not silently omit transitions that never appear in the preview.
+
+Report trial count, unmatched transitions, mean and median preview latency, p95, spread, and trend over time, with the measurement uncertainty. Report frame cadence and long holds separately at receipt and presentation, counting repeated displays of one source frame separately from new content. A steady offset with regular cadence fits consistent delay; irregular intervals demonstrate stutter but do not locate its cause.
+
+The first useful result is whether the custom preview reduces optical latency relative to QuickTime beyond measurement uncertainty. Growing callback-to-handoff residence would support an application-queue problem; small residence would leave upstream processing and downstream presentation unresolved. Neither drop-policy changes nor lower displayed frame rate prove lower source frame rate. Hardware availability, USB timestamp event semantics, QuickTime internals, and actual latency remain open until measured.
